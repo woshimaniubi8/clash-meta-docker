@@ -1,0 +1,69 @@
+name: clash-meta
+
+services:
+  clash:
+    build:
+      context: .
+      args:
+        MIHOMO_IMAGE: ${MIHOMO_IMAGE:-metacubex/mihomo:v1.19.35}
+        METACUBEXD_VERSION: ${METACUBEXD_VERSION:-v1.280.1}
+    image: clash-meta:${IMAGE_TAG:-local}
+    container_name: clash-meta
+    restart: unless-stopped
+
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+
+    ports:
+      # 7890 = HTTP 代理 + SOCKS5 代理（mixed-port，同一个端口两种协议）
+      - "${HOST_MIXED_PORT:-7890}:7890"
+      # 9090 = WebUI(Metacubexd) + RESTful API
+      - "${HOST_WEBUI_PORT:-9090}:9090"
+
+    volumes:
+      # 只读挂配置目录：改完 docker compose restart 生效
+      - ./config:/config:ro
+      # 运行态数据（拉下来的节点池、geodata、cache、面板选择记忆）
+      - mihomo-data:/root/.config/mihomo
+
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # --- 可选：TUN 模式（一般用不到；要跑透明代理/网关时才开）---
+    # cap_add: [NET_ADMIN]
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    # sysctls:
+    #   net.ipv4.ip_forward: 1
+
+  # ---------------------------------------------------------------------------
+  # 可选：订阅转换器。只有「订阅不是 Clash 格式（裸 base64 / 通用分享链接）」
+  # 才需要它。启用方式：
+  #   .env 里设 SUB_CONVERTER_URL=http://subconverter:25500/sub
+  #   docker compose --profile convert up -d
+  # 默认不对宿主机发布端口，只在 compose 网络里给 clash 用。
+  # ---------------------------------------------------------------------------
+  subconverter:
+    image: tindy2013/subconverter:latest
+    container_name: clash-subconverter
+    restart: unless-stopped
+    profiles: ["convert"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mihomo-data:
+    name: clash-meta-data

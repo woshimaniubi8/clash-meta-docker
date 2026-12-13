@@ -1,0 +1,319 @@
+name: build-image
+
+# 自动构建 clash-meta-docker 镜像 → 推 GHCR → 打 GitHub Release
+#
+#   触发方式：
+#     - push main        : 构建并推送镜像（latest + 组合版本 + sha），不建 Release
+#     - push v* tag      : 构建推送，并用该 tag 建 Release
+#     - schedule（每天） : 检测上游 mihomo / metacubexd 新版本，有更新才构建 + 建 Release
+#     - workflow_dispatch: 手动指定版本强制重建，可选是否建 Release
+#
+#   需要的权限：GITHUB_TOKEN 自带 packages:write / contents:write（本文件已声明）
+#   可选 secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（配了才额外推 Docker Hub）
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      mihomo_image:
+        description: "mihomo 基础镜像，留空=自动取上游最新 release（例如 metacubex/mihomo:v1.19.35）"
+        type: string
+        default: ""
+      metacubexd_version:
+        description: "metacubexd 版本，留空=自动取最新（例如 v1.280.1）"
+        type: string
+        default: ""
+      create_release:
+        description: "是否创建 GitHub Release"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "17 3 * * *" # 每天 03:17 UTC 检查上游更新
+
+permissions:
+  contents: write # 创建 Release
+  packages: write # 推送 GHCR
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+  DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------------
+      # 1. 解析上游版本
+      # ---------------------------------------------------------------------
+      - name: 解析上游版本
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_MIHOMO_IMAGE: ${{ inputs.mihomo_image }}
+          INPUT_MCXD: ${{ inputs.metacubexd_version }}
+        run: |
+          set -euo pipefail
+
+          # mihomo：优先手动指定，否则取最新 release tag（与 Docker Hub tag 一致）
+          if [ -n "${INPUT_MIHOMO_IMAGE}" ]; then
+            MIHOMO_IMAGE="${INPUT_MIHOMO_IMAGE}"
+          else
+            MIHOMO_TAG="$(gh api repos/MetaCubeX/mihomo/releases/latest --jq .tag_name)"
+            MIHOMO_IMAGE="metacubex/mihomo:${MIHOMO_TAG}"
+          fi
+          case "${MIHOMO_IMAGE}" in
+            *:*) ;;
+            *) MIHOMO_IMAGE="${MIHOMO_IMAGE}:latest" ;;
+          esac
+          MIHOMO_TAG="${MIHOMO_IMAGE##*:}"
+
+          # metacubexd：手动指定 > 最新 release > Dockerfile 默认值
+          if [ -n "${INPUT_MCXD}" ]; then
+            MCXD="${INPUT_MCXD}"
+          else
+            MCXD="$(gh api repos/MetaCubeX/metacubexd/releases/latest --jq .tag_name || true)"
+          fi
+          if [ -z "${MCXD}" ]; then
+            MCXD="$(sed -n 's/^ARG METACUBEXD_VERSION=//p' Dockerfile | head -n1)"
+          fi
+
+          COMBO="mihomo-${MIHOMO_TAG}-mcxd-${MCXD}"
+          {
+            echo "mihomo_image=${MIHOMO_IMAGE}"
+            echo "mihomo_tag=${MIHOMO_TAG}"
+            echo "mcxd=${MCXD}"
+            echo "combo=${COMBO}"
+          } >> "$GITHUB_OUTPUT"
+          echo "解析结果：${MIHOMO_IMAGE} + metacubexd ${MCXD} → ${COMBO}"
+
+      # ---------------------------------------------------------------------
+      # 2. 构建环境
+      # ---------------------------------------------------------------------
+      - name: 安装 QEMU（arm64）
+        uses: docker/setup-qemu-action@v3
+
+      - name: 安装 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 登录 Docker Hub（可选）
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      # ---------------------------------------------------------------------
+      # 3. 计算镜像标签
+      # ---------------------------------------------------------------------
+      - name: 计算镜像标签
+        id: tags
+        env:
+          COMBO: ${{ steps.ver.outputs.combo }}
+        run: |
+          set -euo pipefail
+          IMG="ghcr.io/${GITHUB_REPOSITORY,,}"   # GHCR 要求全小写
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          TAGS="${IMG}:${COMBO},${IMG}:sha-${SHORT_SHA}"
+          if [ "${GITHUB_REF_TYPE}" = "branch" ]; then TAGS="${TAGS},${IMG}:latest"; fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ];    then TAGS="${TAGS},${IMG}:${GITHUB_REF_NAME}"; fi
+
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            DH="docker.io/${DOCKERHUB_USERNAME}/clash-meta"
+            TAGS="${TAGS},${DH}:${COMBO},${DH}:sha-${SHORT_SHA}"
+            if [ "${GITHUB_REF_TYPE}" = "branch" ]; then TAGS="${TAGS},${DH}:latest"; fi
+            if [ "${GITHUB_REF_TYPE}" = "tag" ];    then TAGS="${TAGS},${DH}:${GITHUB_REF_NAME}"; fi
+          fi
+
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "主镜像：${IMG}:latest"
+
+      # ---------------------------------------------------------------------
+      # 4. 定时任务：版本组合已存在就跳过构建
+      # ---------------------------------------------------------------------
+      - name: 检查该版本组合是否已存在
+        id: exists
+        if: github.event_name == 'schedule'
+        env:
+          COMBO: ${{ steps.ver.outputs.combo }}
+        run: |
+          set -euo pipefail
+          TAG="ghcr.io/${GITHUB_REPOSITORY,,}:${COMBO}"
+          if docker buildx imagetools inspect "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true"  >> "$GITHUB_OUTPUT"
+            echo "已存在 ${TAG}，跳过构建"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "检测到新版本，开始构建"
+          fi
+
+      # ---------------------------------------------------------------------
+      # 5. 构建并推送（amd64 + arm64）
+      # ---------------------------------------------------------------------
+      - name: 构建并推送
+        id: build
+        if: github.event_name != 'schedule' || steps.exists.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            MIHOMO_IMAGE=${{ steps.ver.outputs.mihomo_image }}
+            METACUBEXD_VERSION=${{ steps.ver.outputs.mcxd }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=clash-meta-docker
+            org.opencontainers.image.description=Clash Meta (mihomo) + Metacubexd in one container
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.ver.outputs.combo }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      # ---------------------------------------------------------------------
+      # 6. Release 用的部署包（compose + 配置 + 脚本 + 说明）
+      # ---------------------------------------------------------------------
+      - name: 打包部署包
+        id: bundle
+        if: |
+          (github.event_name == 'schedule' && steps.exists.outputs.exists == 'false') ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release) ||
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        env:
+          COMBO: ${{ steps.ver.outputs.combo }}
+        run: |
+          set -euo pipefail
+          NAME="clash-meta-docker-${COMBO}"
+          mkdir -p "dist/${NAME}"
+          cp docker-compose.yml Dockerfile README.md .env.example .dockerignore .gitignore "dist/${NAME}/"
+          cp -r config docker "dist/${NAME}/"
+          ( cd dist && zip -qr "${NAME}.zip" "${NAME}" )
+          ( cd dist && sha256sum "${NAME}.zip" > "${NAME}.zip.sha256" )
+          ls -lh dist
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------------
+      # 7. 生成 Release 说明
+      # ---------------------------------------------------------------------
+      - name: 生成 Release 说明
+        id: notes
+        if: |
+          (github.event_name == 'schedule' && steps.exists.outputs.exists == 'false') ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release) ||
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        env:
+          COMBO: ${{ steps.ver.outputs.combo }}
+          MIHOMO_IMAGE: ${{ steps.ver.outputs.mihomo_image }}
+          MCXD: ${{ steps.ver.outputs.mcxd }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          BUNDLE: ${{ steps.bundle.outputs.name }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then TAG="${GITHUB_REF_NAME}"; else TAG="${COMBO}"; fi
+          IMG="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          {
+            echo "## clash-meta-docker ${TAG}"
+            echo ""
+            echo "Clash Meta (mihomo) + Metacubexd 一体化镜像，单容器提供 HTTP/SOCKS5 代理 + WebUI。"
+            echo ""
+            echo "| 组件 | 版本 |"
+            echo "|---|---|"
+            echo "| mihomo | \`${MIHOMO_IMAGE}\` |"
+            echo "| Metacubexd | \`${MCXD}\` |"
+            echo "| 平台 | linux/amd64, linux/arm64 |"
+            echo ""
+            echo "**镜像**"
+            echo ""
+            echo '```'
+            echo "docker pull ${IMG}:latest"
+            echo "# 或固定版本"
+            echo "docker pull ${IMG}:${COMBO}"
+            echo "# digest: ${DIGEST}"
+            echo '```'
+            echo ""
+            echo "**部署包**"
+            echo ""
+            echo "\`${BUNDLE}.zip\`：compose / Dockerfile / 配置模板 / entrypoint / README，解压即用。"
+            echo ""
+            echo "**快速开始**"
+            echo ""
+            echo '```bash'
+            echo "unzip ${BUNDLE}.zip && cd ${BUNDLE}"
+            echo "cp .env.example .env    # 填 SUBSCRIPTION_URL，公网机器再填 CONTROLLER_SECRET"
+            echo "docker compose up -d"
+            echo "# 面板 http://127.0.0.1:9090/ui   代理 127.0.0.1:7890 (HTTP + SOCKS5)"
+            echo '```'
+            echo ""
+            echo "> 用镜像部署的话，把 compose 里 \`build: .\` 换成 \`image: ${IMG}:latest\` 即可。"
+          } > release-notes.md
+          cat release-notes.md
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------------
+      # 8. 建 Release（带 zip + sha256）
+      # ---------------------------------------------------------------------
+      - name: 创建 GitHub Release
+        if: |
+          (github.event_name == 'schedule' && steps.exists.outputs.exists == 'false') ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release) ||
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.notes.outputs.tag }}
+          name: ${{ steps.notes.outputs.tag }}
+          body_path: release-notes.md
+          files: |
+            dist/*.zip
+            dist/*.sha256
+          make_latest: true
+          fail_on_unmatched_files: true
+
+      # ---------------------------------------------------------------------
+      # 9. Actions 摘要
+      # ---------------------------------------------------------------------
+      - name: 写入摘要
+        if: always()
+        env:
+          COMBO: ${{ steps.ver.outputs.combo }}
+          MIHOMO_IMAGE: ${{ steps.ver.outputs.mihomo_image }}
+          MCXD: ${{ steps.ver.outputs.mcxd }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "## clash-meta-docker"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| mihomo | \`${MIHOMO_IMAGE}\` |"
+            echo "| metacubexd | \`${MCXD}\` |"
+            echo "| 版本标签 | \`${COMBO}\` |"
+            echo "| digest | \`${DIGEST}\` |"
+            echo "| 平台 | linux/amd64, linux/arm64 |"
+            echo "| 结果 | ${{ job.status }} |"
+            echo ""
+            echo '```'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY,,}:latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

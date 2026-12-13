@@ -1,0 +1,128 @@
+# ===========================================================================
+# mihomo (Clash Meta) 主配置模板
+# 占位符在容器启动时由 docker/entrypoint.sh 用环境变量渲染
+# （MIXED_PORT / LOG_LEVEL / IPV6 / CONTROLLER_SECRET / UI_PATH / SUB_PROVIDER_URL / SUBSCRIPTION_INTERVAL）
+# 想加规则 / 改分组 / 加 DNS：直接改这个文件，然后 docker compose restart
+# ===========================================================================
+
+# HTTP + SOCKS5 混合端口（容器内固定 7890；对外端口在 docker-compose.yml 改）
+mixed-port: ${MIXED_PORT}
+allow-lan: true
+bind-address: "*"
+mode: rule
+log-level: ${LOG_LEVEL}
+ipv6: ${IPV6}
+
+# 延迟/连接优化
+unified-delay: true
+tcp-concurrent: true
+keep-alive-interval: 30
+find-process-mode: "off"
+
+# ---- 控制面 & WebUI -------------------------------------------------------
+external-controller: 0.0.0.0:9090
+external-ui: ${UI_PATH}
+secret: "${CONTROLLER_SECRET}"
+external-controller-cors:
+  allow-origins:
+    - "*"
+  allow-private-network: true
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# ---- 流量嗅探：域名被 IP 直连时也能按域名分流 -----------------------------
+sniffer:
+  enable: true
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+  skip-domain:
+    - "Mijia Cloud"
+    - "+.push.apple.com"
+
+# ---- DNS ------------------------------------------------------------------
+dns:
+  enable: true
+  ipv6: false
+  listen: 0.0.0.0:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "xbox.*.microsoft.com"
+    - "+.xboxlive.com"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - https://223.5.5.5/dns-query
+    - https://doh.pub/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+# ---- 订阅（节点池）--------------------------------------------------------
+proxy-providers:
+  sub:
+    type: http
+    url: "${SUB_PROVIDER_URL}"
+    path: ./providers/sub.yaml
+    interval: ${SUBSCRIPTION_INTERVAL}
+    proxy: DIRECT                     # 拉订阅本身直连，避免鸡生蛋
+    header:
+      User-Agent:
+        - "clash.meta"
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      timeout: 5000
+      lazy: true
+    override:
+      udp: true
+
+# ---- 策略组 ---------------------------------------------------------------
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    use: [sub]
+    proxies:
+      - ♻️ 自动选择
+      - DIRECT
+
+  - name: ♻️ 自动选择
+    type: url-test
+    use: [sub]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+
+  - name: 🎯 全球直连
+    type: select
+    proxies:
+      - DIRECT
+      - 🚀 节点选择
+
+# ---- 规则 -----------------------------------------------------------------
+rules:
+  - DOMAIN-SUFFIX,local,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - GEOIP,CN,🎯 全球直连
+  - MATCH,🚀 节点选择
