@@ -1,0 +1,66 @@
+# ---------------------------------------------------------------------------
+# 直接用 GHCR 上打好的镜像（不用 build，不用克隆仓库）
+#
+#   docker compose -f docker-compose.ghcr.yml up -d
+#
+# 前置：镜像包默认是 private，先登录一次；或者去 GitHub 把 package 改成 Public
+#   echo <你的PAT> | docker login ghcr.io -u <GitHub用户名> --password-stdin
+#
+# 面板：http://127.0.0.1:9090/ui
+# 代理：127.0.0.1:7890（HTTP + SOCKS5 同一个端口）
+# ---------------------------------------------------------------------------
+name: clash-meta
+
+services:
+  clash:
+    image: ghcr.io/woshimaniubi8/clash-meta-docker:latest
+    # 想固定版本就把 latest 换成具体 tag，例如：
+    # image: ghcr.io/woshimaniubi8/clash-meta-docker:mihomo-v1.19.35-mcxd-v1.280.1
+    container_name: clash-meta
+    restart: unless-stopped
+
+    environment:
+      # ===== 必填：订阅地址（Clash / Clash Meta 格式）=====
+      SUBSCRIPTION_URL: "https://your-subscription-url-here"
+      # auto = 订阅带 proxy-groups+rules 就整份用，否则只当节点池
+      # provider = 只取节点，规则用镜像内置模板（要改规则就挂载 ./config）
+      # config = 强制整份订阅当配置
+      SUB_MODE: "auto"
+      # 订阅刷新间隔（秒），0 = 关闭自动刷新
+      SUBSCRIPTION_INTERVAL: "3600"
+      # 非 Clash 订阅（base64/分享链接）才需要，指向 subconverter 的 /sub
+      # SUB_CONVERTER_URL: "http://subconverter:25500/sub"
+
+      # ===== 面板 / API 密码：有公网 IP 就必须设 =====
+      CONTROLLER_SECRET: ""
+
+      LOG_LEVEL: "info"
+      IPV6: "false"
+      TZ: "Asia/Shanghai"
+
+    ports:
+      - "7890:7890"   # HTTP + SOCKS5 混合端口
+      - "9090:9090"   # WebUI + RESTful API
+
+    volumes:
+      # 运行态数据：拉下来的订阅、geodata、面板选择记忆
+      - mihomo-data:/root/.config/mihomo
+
+      # 想自定义规则/分组/DNS（provider 模式）就取消下面这行注释，
+      # 并把仓库里的 config/ 目录放到同级目录
+      # - ./config:/config:ro
+
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  mihomo-data:
+    name: clash-meta-data

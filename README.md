@@ -252,6 +252,12 @@ docker pull ghcr.io/woshimaniubi8/clash-meta-docker:latest
 
 其余不变，`docker compose up -d` 即可。
 
+现成的纯镜像版 compose 直接抄 [`examples/docker-compose.ghcr.yml`](examples/docker-compose.ghcr.yml)，只要改 `SUBSCRIPTION_URL` 和 `CONTROLLER_SECRET`：
+
+```bash
+docker compose -f examples/docker-compose.ghcr.yml up -d
+```
+
 **Release 里有什么**
 
 每次 tag push / 定时发现新版本，都会建一个 Release（tag 名如 `mihomo-v1.19.35-mcxd-v1.280.1`），附带：
