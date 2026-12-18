@@ -31,6 +31,11 @@ RUN set -eux; \
     test -f /opt/metacubexd/index.html; \
     echo "${METACUBEXD_VERSION}" > /opt/metacubexd/.version
 
+# 修 metacubexd 的默认后端地址：空字符串 -> 前端默认连 http://127.0.0.1:9090（远端访问会连错）。
+# 指到 window.location.origin：从哪台机器打开面板，就连哪台机器的 9090。
+RUN printf 'window.__METACUBEXD_CONFIG__ = { defaultBackendURL: window.location.origin, githubToken: "" }\n' \
+      > /opt/metacubexd/config.js
+
 # ---- 离线 geodata：避免首次启动再去 GitHub 拉（大陆容易失败）---------------
 RUN for f in geoip.dat geosite.dat country.mmdb; do \
         curl -fsSL --retry 2 --connect-timeout 15 \

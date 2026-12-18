@@ -131,6 +131,7 @@ docker compose restart
 | `HOST_MIXED_PORT` | `7890` | 宿主机映射端口（HTTP+SOCKS5） |
 | `HOST_WEBUI_PORT` | `9090` | 宿主机映射端口（面板+API） |
 | `CONTROLLER_SECRET` | 空 | 面板/API 密码。**只要机器有公网 IP 就必须设** |
+| `WEBUI_DEFAULT_BACKEND_URL` | 空（同源） | 覆盖面板默认后端地址；默认用 `window.location.origin`，一般不用设 |
 | `LOG_LEVEL` | `info` | `silent` / `error` / `warning` / `info` / `debug` |
 | `IPV6` | `false` | 内核是否启用 IPv6 |
 | `MIHOMO_IMAGE` | `metacubex/mihomo:v1.19.35` | 基础镜像，想升级改这里再 `--build` |
@@ -308,7 +309,17 @@ docker compose exec clash curl -sI https://www.gstatic.com/generate_204
 Docker Hub 走 IPv6 超时是常见坑。给 Docker 配 registry mirror，或者先手动 `docker pull metacubex/mihomo:v1.19.35` 再 build（本地已有 tag 时构建会直接复用）。
 
 **面板打开要求填地址/密钥**
-Metacubexd 的默认后端地址是同源 `http://<当前 host>:9090`；设了 `CONTROLLER_SECRET` 就要在面板里填密钥。
+Metacubexd 不是登录式的面板：设了 `CONTROLLER_SECRET` 后，第一次打开会停在 Connect 页，把 Secret 框填上再点 Connect（以后浏览器会记住）。`defaultBackendURL` 已在镜像里改成 `window.location.origin`，所以 Endpoint URL 默认就是你打开面板用的那个地址，不用手填。
+
+**面板切换节点没反应 / 看不到连接和流量 / 设了密码也不提示输入密码**
+
+这是 metacubexd 的默认后端地址坑：它自带的 `config.js` 里 `defaultBackendURL` 为空，前端默认连 `http://127.0.0.1:9090`。如果你不是在这台 Docker 机器上用 `127.0.0.1` 打开，而是从别的电脑/手机访问 `http://<服务器>:9090/ui`，面板连的其实是「你自己这台电脑的 9090」——没服务就连不上，要是有本地 Clash 在跑，你看到的节点列表和切换动作全是在操作本地那个 Clash，跟这个容器没关系（设了 `CONTROLLER_SECRET` 也不会弹密码，因为根本没连到容器）。
+
+镜像已修：entrypoint 每次启动会把 `ui/config.js` 的 `defaultBackendURL` 写成 `window.location.origin`，从哪台机器打开就连哪台机器的 9090。
+
+> 旧浏览器里已经存过 `http://127.0.0.1:9090` 这个端点的，升级镜像后还需要：面板左下角进 `#/setup`（或设置里的端点列表）把旧端点删掉 / 改成 `http://<服务器>:9090`，或者清一下该站点的 localStorage，然后刷新。
+
+另一个坑：点过面板左上角 **Running Mode** 变成 `Global` 的话，所有流量只走 `GLOBAL` 那一个组，你改「🚀节点选择」等分组里的节点对流量不起作用。切回 `Rule` 即可（重启容器或订阅热重载也会重置回 rule，因为配置里写死 `mode: rule`）。
 
 ## 安全提醒
 
@@ -329,3 +340,4 @@ Metacubexd 的默认后端地址是同源 `http://<当前 host>:9090`；设了 `
 - 非 Clash 订阅（base64）→ subconverter → 正常出节点
 - 无订阅兜底：全直连配置，面板照常可开
 - `CONTROLLER_SECRET` 生效：无密钥 401，带密钥 200
+- 远端打开面板（`http://<LAN-IP>:9090/ui`，非 127.0.0.1）：修复前默认连 127.0.0.1:9090，修复后 `Connected to: http://<LAN-IP>:9090` 自动连上；设 Secret 时停在 Connect 页并要求填 Secret，填完进面板，Running Mode 显示 Rule

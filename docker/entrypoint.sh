@@ -61,6 +61,26 @@ if [ "$ui_ver_src" != "$ui_ver_dst" ] || [ ! -f "$UI_PATH/index.html" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 1.2 修 metacubexd 的默认后端地址
+#     它自带 config.js 的 defaultBackendURL 是空 -> 前端默认连 http://127.0.0.1:9090。
+#     从另一台机器打开面板时，这地址指向的是「访客自己电脑的 9050」，不是容器，
+#     结果就是面板连不上/连到别的 Clash。这里改成当前访问的 origin（同源），
+#     于是 http://server:9090/ui 打开就连 http://server:9090，手机也一样。
+#     想写死别处可用环境变量 WEBUI_DEFAULT_BACKEND_URL 覆盖。
+# ---------------------------------------------------------------------------
+if [ -n "${WEBUI_DEFAULT_BACKEND_URL:-}" ]; then
+    printf "window.__METACUBEXD_CONFIG__ = {\n  defaultBackendURL: '%s',\n  githubToken: '',\n}\n" \
+        "$WEBUI_DEFAULT_BACKEND_URL" > "$UI_PATH/config.js"
+else
+    cat > "$UI_PATH/config.js" <<'EOF'
+window.__METACUBEXD_CONFIG__ = {
+  defaultBackendURL: window.location.origin,
+  githubToken: '',
+}
+EOF
+fi
+
+# ---------------------------------------------------------------------------
 # 工具函数
 # ---------------------------------------------------------------------------
 fetch() { # fetch <url> <outfile>
